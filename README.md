@@ -1,6 +1,6 @@
 # Silo to Bark
 
-A Python worker checks [Silo's v2 admin queue](https://github.com/Silo-Server/silo-server/blob/main/docs/architecture/api-contract.md) every 30 seconds and sends new requests to [Bark](https://github.com/Finb/bark-server) via JSON POST to /push. It includes the media title, type, year and requesting account ID when available. All statuses and sources are included, including auto-approved and watchlist requests.
+A Python worker checks [Silo's v2 admin queue](https://github.com/Silo-Server/silo-server/blob/main/docs/architecture/api-contract.md) every 30 seconds and sends new requests to [Bark](https://github.com/Finb/bark-server) via JSON POST to /push. Each **New media request** alert includes the Silo username, title, media type and year when available. If username lookup fails, the alert uses the account ID. When Silo supplies a TMDB poster path, Bark downloads the poster directly from image.tmdb.org on your phone. No Silo key is sent to TMDB or Bark. All statuses and sources are included, including auto-approved and watchlist requests.
 
 ## Setup
 

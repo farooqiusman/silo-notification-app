@@ -1,9 +1,11 @@
 import json
 import logging
 import os
+import re
 import time
 from pathlib import Path
-from urllib.parse import urlencode, urlsplit
+from urllib.error import HTTPError
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
@@ -43,18 +45,37 @@ def requests_since(config, last):
         params["cursor"] = cursor
 
 
+def requester_name(config, user):
+    if not user:
+        return "Someone"
+    url = config["SILO_URL"] + "/api/v2/admin/users/" + quote(str(user), safe="")
+    try:
+        account = fetch(Request(url, headers={"Authorization": "Bearer " + config["SILO_API_KEY"]}))
+        name = account.get("username")
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+    except Exception as error:
+        if isinstance(error, HTTPError):
+            error.close()
+        logging.warning("Silo username lookup failed (%s), using account ID", type(error).__name__)
+    return f"User #{user}"
+
+
 def push(config, item):
     title = item["title"]
     if item.get("year"):
         title += f" ({item['year']})"
-    user = item.get("requested_by_user_id")
-    requester = f"User #{user}" if user else "Someone"
+    requester = requester_name(config, item.get("requested_by_user_id"))
     payload = {
         "device_key": config["BARK_DEVICE_KEY"],
-        "title": "New Silo request",
+        "title": "New media request",
         "body": f"{requester} requested {title} [{item['media_type']}]",
         "group": "Silo",
     }
+    # Bark downloads the poster on the phone. Never include Silo credentials.
+    poster = item.get("poster_path")
+    if isinstance(poster, str) and re.fullmatch(r"/?[A-Za-z0-9_-]+[.](?:jpg|jpeg|png|webp)", poster, re.I):
+        payload["image"] = "https://image.tmdb.org/t/p/w500/" + poster.lstrip("/")
     result = fetch(Request(config["BARK_URL"] + "/push", json.dumps(payload).encode(),
                            {"Content-Type": "application/json"}))
     if result.get("code") != 200:

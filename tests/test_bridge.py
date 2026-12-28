@@ -22,6 +22,10 @@ class BridgeTest(unittest.TestCase):
 
             def do_GET(self):
                 assert self.headers["Authorization"] == "Bearer silo"
+                if self.path == "/api/v2/admin/users/1":
+                    return self.reply({"username": "Alex"})
+                if self.path == "/api/v2/admin/users/2":
+                    return self.send_error(403)
                 assert self.path.startswith("/api/v2/admin/requests?")
                 start = 1 if "cursor=next" in self.path else 0
                 page = {"next_cursor": "next"} if not start and len(items) > 1 else {}
@@ -43,6 +47,8 @@ class BridgeTest(unittest.TestCase):
                 self.assertFalse(pushes)
                 for title in ["First", "Second"]:
                     items.insert(0, dict(id=title, title=title, media_type="movie"))
+                items[1].update(requested_by_user_id="1", poster_path="/poster.jpg")
+                items[0].update(requested_by_user_id="2")
                 code = 400
                 with self.assertRaises(ValueError):
                     poll(config, path)
@@ -51,7 +57,11 @@ class BridgeTest(unittest.TestCase):
                 poll(config, path)
                 poll(config, path)
                 self.assertEqual(len(pushes), 3)
-                self.assertIn("First", pushes[1]["body"])
+                self.assertEqual(pushes[1]["title"], "New media request")
+                self.assertEqual(pushes[1]["body"], "Alex requested First [movie]")
+                self.assertEqual(pushes[1]["image"], "https://image.tmdb.org/t/p/w500/poster.jpg")
+                self.assertNotIn("image", pushes[2])
+                self.assertIn("User #2", pushes[2]["body"])
                 self.assertIn("Second", pushes[2]["body"])
                 self.assertEqual(pushes[2]["device_key"], "phone")
             finally:
