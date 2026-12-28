@@ -42,20 +42,27 @@ class BridgeTest(unittest.TestCase):
             config = dict(SILO_URL=url, SILO_API_KEY="silo", BARK_URL=url, BARK_DEVICE_KEY="phone")
             path = Path(tmp) / "last-id"
             try:
+                announced = {}
                 items.append({"id": "old"})
-                poll(config, path)
+                poll(config, path, announced)
                 self.assertFalse(pushes)
                 for title in ["First", "Second"]:
                     items.insert(0, dict(id=title, title=title, media_type="movie"))
                 items[1].update(requested_by_user_id="1", poster_path="/poster.jpg")
                 items[0].update(requested_by_user_id="2")
                 code = 400
-                with self.assertRaises(ValueError):
-                    poll(config, path)
-                self.assertEqual(path.read_text(), "old")
-                code = 200
-                poll(config, path)
-                poll(config, path)
+                with self.assertLogs(level="INFO") as logs:
+                    with self.assertRaises(ValueError):
+                        poll(config, path, announced)
+                    self.assertEqual(path.read_text(), "old")
+                    code = 200
+                    poll(config, path, announced)
+                    poll(config, path, announced)
+                events = [line for line in logs.output if "New media request" in line]
+                self.assertEqual(len(events), 2)
+                self.assertIn("Alex requested First [movie]", events[0])
+                self.assertIn("User #2 requested Second [movie]", events[1])
+                self.assertFalse(announced)
                 self.assertEqual(len(pushes), 3)
                 self.assertEqual(pushes[1]["title"], "New media request")
                 self.assertEqual(pushes[1]["body"], "Alex requested First [movie]")

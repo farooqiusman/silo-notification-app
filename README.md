@@ -4,13 +4,42 @@ A Python worker checks [Silo's v2 admin queue](https://github.com/Silo-Server/si
 
 ## Setup
 
-1. Install Docker with Compose v2. For a new installation, copy [example.env](example.env) to `.env` from the project directory. Skip this step if `.env` already exists.
+### 1. Set up the Bark server
 
-   ```sh
-   cp example.env .env
-   ```
+If you already run Bark, skip to step 2. Otherwise, install Docker with Compose v2 and follow the [official Bark server installation and configuration guide on GitHub](https://github.com/Finb/bark-server#readme). The server runs separately from this bridge. It needs outbound access to Apple Push Notification service (APNs).
 
-2. Edit `.env` locally. Keep both keys private. Use HTTPS where possible.
+### 2. Get your Bark device key
+
+#### iPhone
+
+1. Download [Bark – Custom Notifications from the App Store](https://apps.apple.com/app/id1403753865). The [Bark iOS GitHub repository](https://github.com/Finb/Bark#readme) has usage examples and source code.
+2. Open Bark and allow notifications. If your server is only accessible on your home network, connect to your home Wi-Fi first.
+3. In Bark's server list, use **+** to add your self-hosted server. Enter its base URL, such as `https://bark.example.com`, and save it. If you already added it, select that server.
+4. Find the example push URL for **your server**. Check the hostname before copying anything. The default public server may have a different key.
+5. Copy the key from the URL. For a server hosted at the root of its domain, the key is the first segment after the hostname and optional port.
+
+For example, given `https://bark.example.com/EXAMPLE_DEVICE_KEY/title/body?group=example`, use these values in step 3.
+
+```dotenv
+BARK_URL=https://bark.example.com
+BARK_DEVICE_KEY=EXAMPLE_DEVICE_KEY
+```
+
+Replace the example key with yours. Leave out the slashes, title, body and query parameters. Keep both the key and the full push URL private. Anyone with the URL and access to the server can send alerts to your phone.
+
+#### Android
+
+[Official Bark](https://bark.day.app/en-us/) uses Apple's APNs and has no official Android client. There is no Android device key setup for this bridge. Android delivery would require support for another notification service.
+
+### 3. Configure the bridge
+
+Install Docker with Compose v2 if needed. From the project directory, copy [example.env](example.env) to `.env`. Skip the copy if you already have a `.env` file.
+
+```sh
+cp example.env .env
+```
+
+Edit `.env` locally. Keep both keys private. Use HTTPS where possible.
 
 | Setting | Value |
 | --- | --- |
@@ -22,14 +51,54 @@ A Python worker checks [Silo's v2 admin queue](https://github.com/Silo-Server/si
 
 Use ports published on the Docker host for host.docker.internal. For remote hosts use their reachable DNS names or IPs. Localhost inside the worker points to the worker itself. If using Docker service names, attach the bridge to the same external Docker network as those services.
 
-3. Run these commands from the project directory. Compose reads `docker-compose.yaml`, builds the image from `Dockerfile`, and starts the worker.
+The bridge can use a LAN address such as `http://192.168.0.78:8080` for `BARK_URL` if it reaches the same Bark server you registered on your iPhone. Use your actual published port.
+
+### 4. Optional end-to-end encryption for Bark
+
+Encryption is off by default. To enable it, use the same **secret encryption key** in the bridge and on your iPhone. Keep your existing `BARK_DEVICE_KEY` for routing. Never reuse it or the Silo API key as the encryption key.
+
+1. Run this command once to generate a 32-character AES256 key. Docker starts a temporary Python container with networking disabled, prints the key and removes the container. No local Python installation is required. Keep the output private.
+
+   ```sh
+   docker run --rm --network none python:3.13-slim python -c "import secrets; print(secrets.token_urlsafe(24))"
+   ```
+
+2. In Bark's encryption settings, select **AES256**, **GCM** and **noPadding**. Paste the generated text into **Key** and save. If Bark requires an IV to save, use its generator or enter 12 random ASCII characters. The bridge supplies a fresh IV with every GCM or CBC push, overriding the saved IV. There is no IV to copy into the bridge.
+3. Add or update these lines in `.env`. Paste the same generated text after the last equals sign. Use the literal text without decoding it.
+
+   ```dotenv
+   BARK_ENCRYPTION=true
+   BARK_ALGORITHM=AES256
+   BARK_MODE=GCM
+   BARK_ENCRYPTION_KEY=
+   ```
+
+4. Rebuild using step 5, even if the worker was already running. Check for `Bark encryption enabled (AES256-GCM)` and verify a new request on your phone. Bark accepting a push only confirms submission. If the phone displays “Decryption Failed”, compare the key, algorithm and mode on both sides and check that the server forwards the IV.
+
+With `BARK_ENCRYPTION=true`, the key is required. The algorithm and mode default to AES256 and GCM. Invalid settings stop startup. Encryption errors never trigger a plaintext retry. Set `BARK_ENCRYPTION=false` to disable encryption.
+
+| Algorithm | Required ASCII key length | Random bytes for the generator above |
+| --- | --- | --- |
+| AES128 | 16 | 12 |
+| AES192 | 24 | 18 |
+| AES256 | 32 | 24 |
+
+Padding follows the [Bark app settings](https://github.com/Finb/Bark/blob/master/Controller/CryptoSettingViewModel.swift) automatically. GCM authenticates the message and uses no padding. CBC and ECB use PKCS7 for compatibility. CBC uses a 16-character IV. ECB has no IV and reveals repeated patterns. Neither legacy mode authenticates the message. Prefer GCM.
+
+**What stays private.** The bridge [encrypts the notification](https://github.com/Finb/Bark/blob/master/docs/en-us/encryption.md) before sending it. The phone decrypts the title, message, group and poster URL. The encryption key stays on the bridge and phone. The Bark server still receives the device key, IV when applicable, and ciphertext. The phone separately fetches the poster from TMDB. Encrypted mode omits usernames and media titles from bridge logs.
+
+**Protect both directions with HTTPS.** Use `https://` URLs with trusted certificates for both `SILO_URL` and `BARK_URL` to protect API requests, credentials and responses in transit. Bark encryption only covers outgoing notification content. An HTTP LAN connection still exposes API traffic. Silo and the bridge process request details in plaintext.
+
+### 5. Start and test the bridge
+
+Run these commands from the project directory. Compose reads `docker-compose.yaml`, builds the image from `Dockerfile`, and starts the worker.
 
 ```sh
 docker compose up -d --build
 docker compose logs -f bridge
 ```
 
-Wait for “Watching for new Silo requests”, then request a movie in Silo. Check the phone and look for “Bark accepted request” after the next poll. HTTP 401 or 403 from Silo suggests checking the key and its scope.
+On first startup, wait for “Watching for new Silo requests”, then request a movie in Silo. Check the phone and look for “Bark accepted request” after the next poll. HTTP 401 or 403 from Silo suggests checking the key and its scope.
 
 ## Operation
 
@@ -37,4 +106,4 @@ The first successful poll skips existing requests. A named volume stores the las
 
 Compose mounts ./src read-only at /app. Edit src/bridge.py locally and run `docker compose restart bridge` to reload. After changing .env run `docker compose up -d --force-recreate`.
 
-Run the local mock integration test with `python3 -m unittest discover -s tests`. No live credentials are needed.
+Install the Python dependency from the Dockerfile in your test environment. Run the local tests with `python3 -m unittest discover -s tests`. No live credentials are needed.

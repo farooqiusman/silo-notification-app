@@ -1,3 +1,5 @@
+import base64
+import secrets
 import json
 import logging
 import os
@@ -61,21 +63,74 @@ def requester_name(config, user):
     return f"User #{user}"
 
 
-def push(config, item):
+def request_body(config, item):
     title = item["title"]
     if item.get("year"):
         title += f" ({item['year']})"
     requester = requester_name(config, item.get("requested_by_user_id"))
+    return f"{requester} requested {title} [{item['media_type']}]"
+
+
+def encryption_settings(env):
+    enabled = env.get("BARK_ENCRYPTION", "false").strip().lower()
+    if enabled == "false":
+        return None
+    if enabled != "true":
+        raise SystemExit("BARK_ENCRYPTION must be true or false")
+    algorithm = env.get("BARK_ALGORITHM", "AES256").strip().upper()
+    size = {"AES128": 16, "AES192": 24, "AES256": 32}.get(algorithm)
+    if not size:
+        raise SystemExit("BARK_ALGORITHM must be AES128, AES192 or AES256")
+    mode = env.get("BARK_MODE", "GCM").strip().upper()
+    if mode not in ("GCM", "CBC", "ECB"):
+        raise SystemExit("BARK_MODE must be GCM, CBC or ECB")
+    key = env.get("BARK_ENCRYPTION_KEY", "")
+    if len(key) != size or not key.isascii() or not key.isprintable() or key != key.strip():
+        raise SystemExit(f"BARK_ENCRYPTION_KEY must be {size} printable ASCII characters without outer spaces")
+    if key in (env.get("BARK_DEVICE_KEY"), env.get("SILO_API_KEY")):
+        raise SystemExit("Use a separate BARK_ENCRYPTION_KEY")
+    return mode, key.encode("ascii")
+
+
+def encrypt_payload(payload, settings):
+    from cryptography.hazmat.primitives import padding
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    mode, key = settings
+    data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+    envelope = {}
+    # Bark reads the IV as literal UTF-8 and accepts a per-message override.
+    if mode == "GCM":
+        envelope["iv"] = secrets.token_urlsafe(9)
+        encrypted = AESGCM(key).encrypt(envelope["iv"].encode(), data, None)
+    else:
+        if mode == "CBC":
+            envelope["iv"] = secrets.token_urlsafe(12)
+            block_mode = modes.CBC(envelope["iv"].encode())
+        else:
+            block_mode = modes.ECB()
+        padder = padding.PKCS7(128).padder()
+        padded = padder.update(data) + padder.finalize()
+        cipher = Cipher(algorithms.AES(key), block_mode).encryptor()
+        encrypted = cipher.update(padded) + cipher.finalize()
+    envelope["ciphertext"] = base64.b64encode(encrypted).decode()
+    return envelope
+
+
+def push(config, item, body):
     payload = {
-        "device_key": config["BARK_DEVICE_KEY"],
         "title": "New media request",
-        "body": f"{requester} requested {title} [{item['media_type']}]",
+        "body": body,
         "group": "Silo",
     }
     # Bark downloads the poster on the phone. Never include Silo credentials.
     poster = item.get("poster_path")
     if isinstance(poster, str) and re.fullmatch(r"/?[A-Za-z0-9_-]+[.](?:jpg|jpeg|png|webp)", poster, re.I):
         payload["image"] = "https://image.tmdb.org/t/p/w500/" + poster.lstrip("/")
+    if config.get("encryption"):
+        payload = encrypt_payload(payload, config["encryption"])
+    payload["device_key"] = config["BARK_DEVICE_KEY"]
     result = fetch(Request(config["BARK_URL"] + "/push", json.dumps(payload).encode(),
                            {"Content-Type": "application/json"}))
     if result.get("code") != 200:
@@ -88,21 +143,35 @@ def save(path, request_id):
     temp.replace(path)
 
 
-def poll(config, path):
+def poll(config, path, announced):
     last = path.read_text() if path.exists() else None
     pending = requests_since(config, last)
     if last is None:
         save(path, pending[0]["id"] if pending else "")
         logging.info("Watching for new Silo requests")
         return
+    # Keep only outstanding requests so retries don't repeat the announcement.
+    for key in announced.keys() - {item["id"] for item in pending}:
+        del announced[key]
     for item in reversed(pending):
-        push(config, item)
+        key = item["id"]
+        if key not in announced:
+            body = request_body(config, item)
+            if config.get("encryption"):
+                logging.info("New media request #%s", key)
+            else:
+                logging.info("New media request #%s | %s", key, " ".join(body.splitlines()))
+            announced[key] = body
+    for item in reversed(pending):
+        push(config, item, announced[item["id"]])
         save(path, item["id"])
+        del announced[item["id"]]
         logging.info("Bark accepted request %s", item["id"])
 
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    logging.info("Silo media server notification app")
     config = {}
     for key in ("SILO_URL", "SILO_API_KEY", "BARK_URL", "BARK_DEVICE_KEY"):
         value = os.getenv(key, "").strip()
@@ -114,12 +183,20 @@ def main():
             if url.scheme not in ("http", "https") or not url.hostname or url.query or url.fragment:
                 raise SystemExit(f"Invalid {key} in .env")
         config[key] = value
+    config["encryption"] = encryption_settings(os.environ)
+    if config["encryption"]:
+        mode, key = config["encryption"]
+        logging.info("Bark encryption enabled (AES%d-%s)", len(key) * 8, mode)
+        if mode != "GCM":
+            logging.warning("Legacy mode lacks authentication. Prefer GCM.")
     interval = int(os.getenv("POLL_SECONDS", "30"))
     if interval < 1:
         raise SystemExit("POLL_SECONDS must be positive")
+    logging.info("Checking Silo for new requests every %d seconds", interval)
+    announced = {}
     while True:
         try:
-            poll(config, Path("/data/last-id"))
+            poll(config, Path("/data/last-id"), announced)
         except Exception as error:
             logging.error("Poll failed (%s %s), retrying in %ds",
                           type(error).__name__, getattr(error, "code", ""), interval)
