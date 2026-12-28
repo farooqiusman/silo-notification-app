@@ -48,6 +48,9 @@ Edit `.env` locally. Keep both keys private. Use HTTPS where possible.
 | BARK_URL | Self-hosted Bark base URL, e.g. http://host.docker.internal:8080 without /push or a device key |
 | BARK_DEVICE_KEY | Device key shown in the phone's Bark app for this server |
 | POLL_SECONDS | Positive integer, default 30 |
+| BARK_MESSAGE_TTL_DAYS | Automatic expiry is off by default (0). Set a positive number of days to enable it. |
+
+The bridge omits [message TTL](https://github.com/Finb/bark-server/blob/master/docs/API_V2.md) by default. Set `BARK_MESSAGE_TTL_DAYS=10` to expire new archived Silo alerts after 10 days, including encrypted alerts and startup tests. This can expire the last remaining message. Changing the setting does not affect previously sent messages.
 
 Use ports published on the Docker host for host.docker.internal. For remote hosts use their reachable DNS names or IPs. Localhost inside the worker points to the worker itself. If using Docker service names, attach the bridge to the same external Docker network as those services.
 

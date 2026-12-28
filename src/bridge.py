@@ -132,6 +132,9 @@ def push(config, item, body):
 
 
 def send_bark(config, payload):
+    days = config.get("BARK_MESSAGE_TTL_DAYS", 0)
+    if days:
+        payload["ttl"] = days * 86400
     if config.get("encryption"):
         payload = encrypt_payload(payload, config["encryption"])
     payload["device_key"] = config["BARK_DEVICE_KEY"]
@@ -187,6 +190,10 @@ def main():
             if url.scheme not in ("http", "https") or not url.hostname or url.query or url.fragment:
                 raise SystemExit(f"Invalid {key} in .env")
         config[key] = value
+    days = os.getenv("BARK_MESSAGE_TTL_DAYS", "0").strip()
+    if not days.isdecimal():
+        raise SystemExit("BARK_MESSAGE_TTL_DAYS must be a non-negative whole number")
+    config["BARK_MESSAGE_TTL_DAYS"] = int(days)
     config["encryption"] = encryption_settings(os.environ)
     if config["encryption"]:
         mode, key = config["encryption"]

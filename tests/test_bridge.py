@@ -7,7 +7,7 @@ from pathlib import Path
 
 from unittest.mock import patch
 
-from src.bridge import main, poll
+from src.bridge import main, poll, send_bark
 
 
 class BridgeTest(unittest.TestCase):
@@ -29,6 +29,17 @@ class BridgeTest(unittest.TestCase):
             self.assertEqual(json.loads(fetch.call_args.args[0].data), {
                 "title": "Test", "body": "Hello from Silo notification app",
                 "group": "Silo", "device_key": "phone"})
+
+    @patch("src.bridge.fetch", return_value={"code": 200})
+    def test_expiry_override(self, fetch):
+        for days in (0, 7):
+            send_bark(dict(BARK_URL="http://bark", BARK_DEVICE_KEY="phone",
+                           BARK_MESSAGE_TTL_DAYS=days), {"body": "Test"})
+            payload = json.loads(fetch.call_args.args[0].data)
+            if days:
+                self.assertEqual(payload["ttl"], 604800)
+            else:
+                self.assertNotIn("ttl", payload)
 
     def test_delivery(self):
         items = []
@@ -92,5 +103,6 @@ class BridgeTest(unittest.TestCase):
                 self.assertIn("User #2", pushes[2]["body"])
                 self.assertIn("Second", pushes[2]["body"])
                 self.assertEqual(pushes[2]["device_key"], "phone")
+                self.assertNotIn("ttl", pushes[2])
             finally:
                 server.shutdown()
