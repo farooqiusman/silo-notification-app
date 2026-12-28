@@ -7,7 +7,7 @@ from pathlib import Path
 
 from unittest.mock import patch
 
-from src.bridge import main, poll, send_bark
+from src.bridge import main, poll, push, send_bark
 
 
 class BridgeTest(unittest.TestCase):
@@ -40,6 +40,12 @@ class BridgeTest(unittest.TestCase):
                 self.assertEqual(payload["ttl"], 604800)
             else:
                 self.assertNotIn("ttl", payload)
+
+    @patch("src.bridge.fetch", return_value={"code": 200})
+    def test_links_disabled(self, fetch):
+        config = dict(BARK_URL="http://bark", BARK_DEVICE_KEY="phone", SILO_DEEP_LINK_ENABLED=False)
+        push(config, {"title": "First", "library_content_id": "123"}, "Test")
+        self.assertNotIn("url", json.loads(fetch.call_args.args[0].data))
 
     def test_delivery(self):
         items = []
@@ -81,7 +87,7 @@ class BridgeTest(unittest.TestCase):
                 for title in ["First", "Second"]:
                     items.insert(0, dict(id=title, title=title, media_type="movie"))
                 items[1].update(requested_by_user_id="1", poster_path="/poster.jpg")
-                items[0].update(requested_by_user_id="2")
+                items[0].update(requested_by_user_id="2", library_content_id="123")
                 code = 400
                 with self.assertLogs(level="INFO") as logs:
                     with self.assertRaises(ValueError):
@@ -99,6 +105,8 @@ class BridgeTest(unittest.TestCase):
                 self.assertEqual(pushes[1]["title"], "New media request")
                 self.assertEqual(pushes[1]["body"], "Alex requested First [movie]")
                 self.assertEqual(pushes[1]["image"], "https://image.tmdb.org/t/p/w500/poster.jpg")
+                self.assertEqual(pushes[1]["url"], "silo://search?q=First")
+                self.assertEqual(pushes[2]["url"], "silo://item/123")
                 self.assertNotIn("image", pushes[2])
                 self.assertIn("User #2", pushes[2]["body"])
                 self.assertIn("Second", pushes[2]["body"])

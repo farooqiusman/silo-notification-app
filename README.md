@@ -47,8 +47,15 @@ Edit `.env` locally. Keep both keys private. Use HTTPS where possible.
 | SILO_API_KEY | Admin account API key with [admin:monitor:read](https://github.com/Silo-Server/silo-server/blob/main/docs/api-keys-api.md) scope, without the Bearer prefix |
 | BARK_URL | Self-hosted Bark base URL, e.g. http://host.docker.internal:8080 without /push or a device key |
 | BARK_DEVICE_KEY | Device key shown in the phone's Bark app for this server |
+| SILO_DEEP_LINK_ENABLED | Open Silo on iOS when tapping a media alert. Defaults to `true`. Set to `false` to disable. |
 | POLL_SECONDS | Positive integer, default 30 |
 | BARK_MESSAGE_TTL_DAYS | Automatic expiry is off by default (0). Set a positive number of days to enable it. |
+
+### Opening media on iPhone
+
+Install Silo and sign in to the same server. Tap a new media alert to open the library item if Silo supplied a library content ID. Otherwise, [Silo for iOS](https://github.com/Silo-Server/silo-apple/blob/main/iosApp/iosApp/ContentView.swift) opens Search with the title filled in. Pending requests may have no library results. These links do not open the approval screen. Bark encryption also protects the link. Startup tests have no link.
+
+### Message retention
 
 The bridge omits [message TTL](https://github.com/Finb/bark-server/blob/master/docs/API_V2.md) by default. Set `BARK_MESSAGE_TTL_DAYS=10` to expire new archived Silo alerts after 10 days, including encrypted alerts and startup tests. This can expire the last remaining message. Changing the setting does not affect previously sent messages.
 

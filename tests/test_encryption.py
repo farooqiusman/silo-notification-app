@@ -27,7 +27,7 @@ class EncryptionTest(unittest.TestCase):
                         BARK_ALGORITHM=f"AES{size * 8}", BARK_MODE=mode))
                     config = dict(encryption=settings, BARK_MESSAGE_TTL_DAYS=10, BARK_DEVICE_KEY="phone", BARK_URL="https://example.org")
                     def send():
-                        push(config, {"poster_path": "/test.jpg"}, "Alex requested Amélie")
+                        push(config, {"poster_path": "/test.jpg", "title": "Amélie & Co."}, "Alex requested Amélie")
                         return json.loads(fetch.call_args.args[0].data)
                     data = send()
                     self.assertEqual(data.pop("device_key"), "phone")
@@ -49,4 +49,5 @@ class EncryptionTest(unittest.TestCase):
                         raw = unpad.update(raw) + unpad.finalize()
                     self.assertEqual(json.loads(raw), {
                         "title": "New media request", "body": "Alex requested Amélie",
+                        "url": "silo://search?q=Am%C3%A9lie%20%26%20Co.",
                         "ttl": 864000, "image": "https://image.tmdb.org/t/p/w500/test.jpg", "group": "Silo"})

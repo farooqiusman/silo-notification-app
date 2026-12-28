@@ -124,6 +124,12 @@ def push(config, item, body):
         "body": body,
         "group": "Silo",
     }
+    if config.get("SILO_DEEP_LINK_ENABLED", True):
+        content_id = str(item.get("library_content_id") or "").strip()
+        if content_id:
+            payload["url"] = "silo://item/" + quote(content_id, safe="")
+        elif item.get("title"):
+            payload["url"] = "silo://search?q=" + quote(item["title"], safe="")
     # Bark downloads the poster on the phone. Never include Silo credentials.
     poster = item.get("poster_path")
     if isinstance(poster, str) and re.fullmatch(r"/?[A-Za-z0-9_-]+[.](?:jpg|jpeg|png|webp)", poster, re.I):
@@ -190,6 +196,10 @@ def main():
             if url.scheme not in ("http", "https") or not url.hostname or url.query or url.fragment:
                 raise SystemExit(f"Invalid {key} in .env")
         config[key] = value
+    deep_links = os.getenv("SILO_DEEP_LINK_ENABLED", "true").strip().lower()
+    if deep_links not in ("true", "false"):
+        raise SystemExit("SILO_DEEP_LINK_ENABLED must be true or false")
+    config["SILO_DEEP_LINK_ENABLED"] = deep_links == "true"
     days = os.getenv("BARK_MESSAGE_TTL_DAYS", "0").strip()
     if not days.isdecimal():
         raise SystemExit("BARK_MESSAGE_TTL_DAYS must be a non-negative whole number")
