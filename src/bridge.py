@@ -1,3 +1,4 @@
+from datetime import date
 import base64
 import secrets
 import json
@@ -24,10 +25,10 @@ def fetch(request):
         return json.load(response)
 
 
-def requests_since(config, last):
+def requests_since(config, last, **filters):
     url = config["SILO_URL"] + "/api/v2/admin/requests"
     headers = {"Authorization": "Bearer " + config["SILO_API_KEY"]}
-    params = {"limit": 50}
+    params = {"limit": 50, **filters}
     pending = []
     cursors = set()
     while True:
@@ -118,7 +119,7 @@ def encrypt_payload(payload, settings):
     return envelope
 
 
-def push(config, item, body):
+def push(config, item, body, notification_id=None):
     payload = {
         "title": "New media request",
         "body": body,
@@ -134,15 +135,21 @@ def push(config, item, body):
     poster = item.get("poster_path")
     if isinstance(poster, str) and re.fullmatch(r"/?[A-Za-z0-9_-]+[.](?:jpg|jpeg|png|webp)", poster, re.I):
         payload["image"] = "https://image.tmdb.org/t/p/w500/" + poster.lstrip("/")
-    send_bark(config, payload)
+    send_bark(config, payload, notification_id)
 
 
-def send_bark(config, payload):
-    days = config.get("BARK_MESSAGE_TTL_DAYS", 0)
-    if days:
-        payload["ttl"] = days * 86400
+def send_bark(config, payload, notification_id=None):
+    if notification_id:
+        payload["id"] = notification_id
     if config.get("encryption"):
         payload = encrypt_payload(payload, config["encryption"])
+        if notification_id:
+            # Both the decrypted archive and APNs need the same opaque ID.
+            payload["id"] = notification_id
+    post_bark(config, payload)
+
+
+def post_bark(config, payload):
     payload["device_key"] = config["BARK_DEVICE_KEY"]
     result = fetch(Request(config["BARK_URL"] + "/push", json.dumps(payload).encode(),
                            {"Content-Type": "application/json"}))
@@ -154,6 +161,32 @@ def save(path, request_id):
     temp = path.with_suffix(".tmp")
     temp.write_text(request_id)
     temp.replace(path)
+
+
+def cleanup_series(config, path, today):
+    if not path.exists():
+        return
+    state = json.loads(path.read_text())
+    if state["day"] >= today:
+        return
+    tracked = state["alerts"]
+    if tracked:
+        for item in requests_since(config, "", media_type="series"):
+            key = item["id"]
+            if key not in tracked or item.get("media_type") != "series":
+                continue
+            approved = item.get("approved_at") or item.get("status") in (
+                "approved", "queued", "downloading", "completed"
+            )
+            if not approved or item.get("outcome") in ("declined", "cancelled"):
+                continue
+            # Bark processes silent deletes outside the encryption extension.
+            post_bark(config, {"id": tracked[key], "delete": "1"})
+            del tracked[key]
+            save(path, json.dumps(state))
+            logging.info("Bark accepted removal for series request #%s", key)
+    state["day"] = today
+    save(path, json.dumps(state))
 
 
 def poll(config, path, announced):
@@ -176,7 +209,16 @@ def poll(config, path, announced):
                 logging.info("New media request #%s | %s", key, " ".join(body.splitlines()))
             announced[key] = body
     for item in reversed(pending):
-        push(config, item, announced[item["id"]])
+        if config.get("cleanup") and item.get("media_type") == "series":
+            tracking = path.with_name("series.json")
+            state = json.loads(tracking.read_text()) if tracking.exists() else {
+                "day": date.today().isoformat(), "alerts": {}
+            }
+            notification_id = state["alerts"].setdefault(item["id"], secrets.token_hex(16))
+            push(config, item, announced[item["id"]], notification_id)
+            save(tracking, json.dumps(state))
+        else:
+            push(config, item, announced[item["id"]])
         save(path, item["id"])
         del announced[item["id"]]
         logging.info("Bark accepted request %s", item["id"])
@@ -200,10 +242,10 @@ def main():
     if deep_links not in ("true", "false"):
         raise SystemExit("SILO_DEEP_LINK_ENABLED must be true or false")
     config["SILO_DEEP_LINK_ENABLED"] = deep_links == "true"
-    days = os.getenv("BARK_MESSAGE_TTL_DAYS", "0").strip()
-    if not days.isdecimal():
-        raise SystemExit("BARK_MESSAGE_TTL_DAYS must be a non-negative whole number")
-    config["BARK_MESSAGE_TTL_DAYS"] = int(days)
+    cleanup = os.getenv("SILO_CLEANUP_APPROVED_SERIES", "true").strip().lower()
+    if cleanup not in ("true", "false"):
+        raise SystemExit("SILO_CLEANUP_APPROVED_SERIES must be true or false")
+    config["cleanup"] = cleanup == "true"
     config["encryption"] = encryption_settings(os.environ)
     if config["encryption"]:
         mode, key = config["encryption"]
@@ -218,7 +260,7 @@ def main():
         logging.info("Bark encryption enabled (AES%d-%s)", len(key) * 8, mode)
         if mode != "GCM":
             logging.warning("Legacy mode lacks authentication. Prefer GCM.")
-    interval = int(os.getenv("POLL_SECONDS", "30"))
+    interval = int(os.getenv("POLL_SECONDS", "10"))
     if interval < 1:
         raise SystemExit("POLL_SECONDS must be positive")
     try:
@@ -229,7 +271,15 @@ def main():
         logging.info("Bark accepted startup test")
     logging.info("Checking Silo for new requests every %d seconds", interval)
     announced = {}
+    checked_day = None
     while True:
+        today = date.today().isoformat()
+        if config["cleanup"] and today != checked_day:
+            try:
+                cleanup_series(config, Path("/data/series.json"), today)
+                checked_day = today
+            except Exception as error:
+                logging.warning("Series cleanup failed (%s), will retry", type(error).__name__)
         try:
             poll(config, Path("/data/last-id"), announced)
         except Exception as error:

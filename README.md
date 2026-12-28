@@ -1,6 +1,6 @@
 # Silo to Bark
 
-A Python worker checks [Silo's v2 admin queue](https://github.com/Silo-Server/silo-server/blob/main/docs/architecture/api-contract.md) every 30 seconds and sends new requests to [Bark](https://github.com/Finb/bark-server) via JSON POST to /push. Each **New media request** alert includes the Silo username, title, media type and year when available. If username lookup fails, the alert uses the account ID. When Silo supplies a TMDB poster path, Bark downloads the poster directly from image.tmdb.org on your phone. No Silo key is sent to TMDB or Bark. All statuses and sources are included, including auto-approved and watchlist requests.
+A Python worker checks [Silo's v2 admin queue](https://github.com/Silo-Server/silo-server/blob/main/docs/architecture/api-contract.md) every 10 seconds by default and sends new requests to [Bark](https://github.com/Finb/bark-server) via JSON POST to /push. Each **New media request** alert includes the Silo username, title, media type and year when available. If username lookup fails, the alert uses the account ID. When Silo supplies a TMDB poster path, Bark downloads the poster directly from image.tmdb.org on your phone. No Silo key is sent to TMDB or Bark. All statuses and sources are included, including auto-approved and watchlist requests.
 
 ## Setup
 
@@ -48,8 +48,8 @@ Edit `.env` locally. Keep both keys private. Use HTTPS where possible.
 | BARK_URL | Self-hosted Bark base URL, e.g. http://host.docker.internal:8080 without /push or a device key |
 | BARK_DEVICE_KEY | Device key shown in the phone's Bark app for this server |
 | SILO_DEEP_LINK_ENABLED | Open Silo on iOS when tapping a media alert. Defaults to `true`. Set to `false` to disable. |
-| POLL_SECONDS | Positive integer, default 30 |
-| BARK_MESSAGE_TTL_DAYS | Automatic expiry is off by default (0). Set a positive number of days to enable it. |
+| POLL_SECONDS | Positive integer, default 10 |
+| SILO_CLEANUP_APPROVED_SERIES | Defaults to `true`. Set to `false` to stop nightly removal requests. |
 
 ### Opening media on iPhone
 
@@ -57,7 +57,9 @@ Install Silo and sign in to the same server. Tap a new media alert to open the l
 
 ### Message retention
 
-The bridge omits [message TTL](https://github.com/Finb/bark-server/blob/master/docs/API_V2.md) by default. Set `BARK_MESSAGE_TTL_DAYS=10` to expire new archived Silo alerts after 10 days, including encrypted alerts and startup tests. This can expire the last remaining message. Changing the setting does not affect previously sent messages.
+On the first poll after midnight (Docker host time via `/etc/localtime`), the bridge checks Silo for approved series, including those already queued, downloading or completed. It catches up after downtime. Pending, cancelled and declined requests, movies and startup tests are left alone.
+
+Only series alerts sent while cleanup is enabled have tracked IDs. The state volume stores request IDs and random Bark IDs. Use a separate volume for each server and phone. The [Bark server](https://github.com/Finb/bark-server/blob/master/apns/apns.go) sends a silent deletion request to [Bark on iOS](https://github.com/Finb/Bark/blob/master/Bark/AppDelegate.swift). Use current versions of both. The random ID and delete flag travel outside the encrypted content, so use HTTPS. Server acceptance does not guarantee iOS background delivery. Failed submissions retry on subsequent polls.
 
 Use ports published on the Docker host for host.docker.internal. For remote hosts use their reachable DNS names or IPs. Localhost inside the worker points to the worker itself. If using Docker service names, attach the bridge to the same external Docker network as those services.
 

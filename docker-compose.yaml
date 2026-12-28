@@ -10,6 +10,7 @@ services:
     volumes:
       - ./src:/app:ro
       - state:/data
+      - /etc/localtime:/etc/localtime:ro
 
 volumes:
   state:

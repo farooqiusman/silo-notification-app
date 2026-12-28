@@ -7,7 +7,7 @@ from pathlib import Path
 
 from unittest.mock import patch
 
-from src.bridge import main, poll, push, send_bark
+from src.bridge import cleanup_series, main, poll, push
 
 
 class BridgeTest(unittest.TestCase):
@@ -25,27 +25,48 @@ class BridgeTest(unittest.TestCase):
             with self.assertLogs(level="INFO"), self.assertRaises(StopIteration):
                 main()
             self.assertEqual(poll_mock.call_count, 2)
+            sleep.assert_called_with(10)
             fetch.assert_called_once()
             self.assertEqual(json.loads(fetch.call_args.args[0].data), {
                 "title": "Test", "body": "Hello from Silo notification app",
                 "group": "Silo", "device_key": "phone"})
 
     @patch("src.bridge.fetch", return_value={"code": 200})
-    def test_expiry_override(self, fetch):
-        for days in (0, 7):
-            send_bark(dict(BARK_URL="http://bark", BARK_DEVICE_KEY="phone",
-                           BARK_MESSAGE_TTL_DAYS=days), {"body": "Test"})
-            payload = json.loads(fetch.call_args.args[0].data)
-            if days:
-                self.assertEqual(payload["ttl"], 604800)
-            else:
-                self.assertNotIn("ttl", payload)
-
-    @patch("src.bridge.fetch", return_value={"code": 200})
     def test_links_disabled(self, fetch):
         config = dict(BARK_URL="http://bark", BARK_DEVICE_KEY="phone", SILO_DEEP_LINK_ENABLED=False)
         push(config, {"title": "First", "library_content_id": "123"}, "Test")
         self.assertNotIn("url", json.loads(fetch.call_args.args[0].data))
+
+    @patch("src.bridge.fetch", return_value={"code": 200})
+    @patch("src.bridge.requests_since")
+    def test_midnight(self, requests, fetch):
+        config = dict(cleanup=True, BARK_URL="http://bark", BARK_DEVICE_KEY="phone",
+                      encryption=("GCM", b"k" * 32))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "last-id"
+            path.write_text("old")
+            tracking = path.with_name("series.json")
+            items = [dict(id=str(i), title="Show", media_type="series", status="pending")
+                     for i in range(3)]
+            requests.return_value = items
+            poll(config, path, {})
+            first = json.loads(fetch.call_args.args[0].data)
+            self.assertIn("ciphertext", first)
+            fetch.reset_mock()
+            items[0]["status"] = "downloading"
+            items[1].update(status="approved", outcome="cancelled")
+            cleanup_series(config, tracking, json.loads(tracking.read_text())["day"])
+            fetch.assert_not_called()
+            fetch.return_value = {"code": 400}
+            with self.assertRaises(ValueError):
+                cleanup_series(config, tracking, "9999-01-01")
+            fetch.return_value = {"code": 200}
+            cleanup_series(config, tracking, "9999-01-01")
+            cleanup_series(config, tracking, "9999-01-01")
+            self.assertEqual(fetch.call_count, 2)
+            self.assertEqual(json.loads(fetch.call_args.args[0].data),
+                             {"device_key": "phone", "delete": "1", "id": first["id"]})
+            self.assertEqual(set(json.loads(tracking.read_text())["alerts"]), {"1", "2"})
 
     def test_delivery(self):
         items = []
