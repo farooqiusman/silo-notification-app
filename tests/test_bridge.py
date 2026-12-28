@@ -5,10 +5,31 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-from src.bridge import poll
+from unittest.mock import patch
+
+from src.bridge import main, poll
 
 
 class BridgeTest(unittest.TestCase):
+    @patch.dict("os.environ", dict(SILO_URL="http://silo", SILO_API_KEY="key",
+                                   BARK_URL="http://bark", BARK_DEVICE_KEY="phone"), clear=True)
+    @patch("src.bridge.time.sleep")
+    @patch("src.bridge.poll")
+    @patch("src.bridge.fetch")
+    def test_startup(self, fetch, poll_mock, sleep):
+        for result in ({"code": 200}, {"code": 400}):
+            fetch.reset_mock()
+            poll_mock.reset_mock()
+            sleep.side_effect = [None, StopIteration]
+            fetch.return_value = result
+            with self.assertLogs(level="INFO"), self.assertRaises(StopIteration):
+                main()
+            self.assertEqual(poll_mock.call_count, 2)
+            fetch.assert_called_once()
+            self.assertEqual(json.loads(fetch.call_args.args[0].data), {
+                "title": "Test", "body": "Hello from Silo notification app",
+                "group": "Silo", "device_key": "phone"})
+
     def test_delivery(self):
         items = []
         pushes = []

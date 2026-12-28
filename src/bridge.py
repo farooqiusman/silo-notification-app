@@ -128,6 +128,10 @@ def push(config, item, body):
     poster = item.get("poster_path")
     if isinstance(poster, str) and re.fullmatch(r"/?[A-Za-z0-9_-]+[.](?:jpg|jpeg|png|webp)", poster, re.I):
         payload["image"] = "https://image.tmdb.org/t/p/w500/" + poster.lstrip("/")
+    send_bark(config, payload)
+
+
+def send_bark(config, payload):
     if config.get("encryption"):
         payload = encrypt_payload(payload, config["encryption"])
     payload["device_key"] = config["BARK_DEVICE_KEY"]
@@ -186,12 +190,26 @@ def main():
     config["encryption"] = encryption_settings(os.environ)
     if config["encryption"]:
         mode, key = config["encryption"]
+        # Exercise the configured cipher before polling, without sending a push.
+        try:
+            encrypt_payload({}, config["encryption"])
+        except ImportError as error:
+            raise SystemExit(
+                f"Cannot load encryption dependency {error.name!r}. "
+                "Rebuild with docker compose up -d --build --force-recreate bridge"
+            ) from None
         logging.info("Bark encryption enabled (AES%d-%s)", len(key) * 8, mode)
         if mode != "GCM":
             logging.warning("Legacy mode lacks authentication. Prefer GCM.")
     interval = int(os.getenv("POLL_SECONDS", "30"))
     if interval < 1:
         raise SystemExit("POLL_SECONDS must be positive")
+    try:
+        send_bark(config, {"title": "Test", "body": "Hello from Silo notification app", "group": "Silo"})
+    except Exception as error:
+        logging.warning("Startup test failed (%s), continuing with Silo polling", type(error).__name__)
+    else:
+        logging.info("Bark accepted startup test")
     logging.info("Checking Silo for new requests every %d seconds", interval)
     announced = {}
     while True:

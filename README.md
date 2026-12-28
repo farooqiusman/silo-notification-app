@@ -98,6 +98,8 @@ docker compose up -d --build
 docker compose logs -f bridge
 ```
 
+Each time the bridge starts, it sends one **Test** notification with the message “Hello from Silo notification app” using your configured Bark encryption settings. If the test fails, the bridge logs a warning and continues polling without retrying the test.
+
 On first startup, wait for “Watching for new Silo requests”, then request a movie in Silo. Check the phone and look for “Bark accepted request” after the next poll. HTTP 401 or 403 from Silo suggests checking the key and its scope.
 
 ## Operation
