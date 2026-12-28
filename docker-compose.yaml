@@ -1,0 +1,15 @@
+services:
+  bridge:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./src:/app:ro
+      - state:/data
+
+volumes:
+  state:
