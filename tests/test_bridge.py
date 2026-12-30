@@ -7,7 +7,7 @@ from pathlib import Path
 
 from unittest.mock import patch
 
-from src.bridge import cleanup_series, main, poll, push
+from src.bridge import cleanup_media, main, poll, push
 
 
 class BridgeTest(unittest.TestCase):
@@ -48,6 +48,7 @@ class BridgeTest(unittest.TestCase):
             tracking = path.with_name("series.json")
             items = [dict(id=str(i), title="Show", media_type="series", status="pending")
                      for i in range(3)]
+            items[0]["media_type"] = "movie"
             requests.return_value = items
             poll(config, path, {})
             first = json.loads(fetch.call_args.args[0].data)
@@ -55,18 +56,41 @@ class BridgeTest(unittest.TestCase):
             fetch.reset_mock()
             items[0]["status"] = "downloading"
             items[1].update(status="approved", outcome="cancelled")
-            cleanup_series(config, tracking, json.loads(tracking.read_text())["day"])
+            cleanup_media(config, tracking, json.loads(tracking.read_text())["day"])
             fetch.assert_not_called()
             fetch.return_value = {"code": 400}
-            with self.assertRaises(ValueError):
-                cleanup_series(config, tracking, "9999-01-01")
+            with self.assertLogs(level="INFO") as logs, self.assertRaises(RuntimeError):
+                cleanup_media(config, tracking, "9999-01-01")
+            self.assertIn("approved [#0]", " ".join(logs.output))
+            self.assertNotIn("Show", " ".join(logs.output))
             fetch.return_value = {"code": 200}
-            cleanup_series(config, tracking, "9999-01-01")
-            cleanup_series(config, tracking, "9999-01-01")
+            cleanup_media(config, tracking, "9999-01-01")
+            cleanup_media(config, tracking, "9999-01-01")
             self.assertEqual(fetch.call_count, 2)
             self.assertEqual(json.loads(fetch.call_args.args[0].data),
                              {"device_key": "phone", "delete": "1", "id": first["id"]})
             self.assertEqual(set(json.loads(tracking.read_text())["alerts"]), {"1", "2"})
+
+    @patch("src.bridge.requests_since")
+    @patch("src.bridge.post_bark", side_effect=[ValueError(), None])
+    def test_cleanup_logs_and_partial_failure(self, bark, requests):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "series.json"
+            with self.assertLogs(level="INFO") as logs:
+                cleanup_media({}, path, "2026-12-28")
+            self.assertIn("No tracked media", logs.output[0])
+            path.write_text(json.dumps({"day": "2026-12-27", "alerts": {"1": "a", "2": "b", "3": "c"}}))
+            requests.return_value = [dict(id=k, media_type="series", status="approved", title=t)
+                                     for k, t in [("1", "First"), ("2", "Second")]]
+            requests.return_value[0]["media_type"] = "movie"
+            with self.assertLogs(level="INFO") as logs, self.assertRaises(RuntimeError):
+                cleanup_media({}, path, "2026-12-28")
+            requests.assert_called_once_with({}, "")
+            output = " ".join(logs.output)
+            self.assertIn("approved [#1 First, #2 Second]", output)
+            self.assertIn("missing from Silo: 3", output)
+            self.assertIn("1 accepted, 1 failed, 2 still tracked", output)
+            self.assertEqual(json.loads(path.read_text())["alerts"], {"1": "a", "3": "c"})
 
     def test_delivery(self):
         items = []

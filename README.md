@@ -1,10 +1,28 @@
-# Silo to Bark
+# Silo notifications with Bark and Apprise
 
-A Python worker checks [Silo's v2 admin queue](https://github.com/Silo-Server/silo-server/blob/main/docs/architecture/api-contract.md) every 10 seconds by default and sends new requests to [Bark](https://github.com/Finb/bark-server) via JSON POST to /push. Each **New media request** alert includes the Silo username, title, media type and year when available. If username lookup fails, the alert uses the account ID. When Silo supplies a TMDB poster path, Bark downloads the poster directly from image.tmdb.org on your phone. No Silo key is sent to TMDB or Bark. All statuses and sources are included, including auto-approved and watchlist requests.
+A Python worker checks [Silo's v2 admin queue](https://github.com/Silo-Server/silo-server/blob/main/docs/architecture/api-contract.md) every 10 seconds by default and sends new requests to [Bark](https://github.com/Finb/bark-server) or [Apprise API](https://github.com/caronc/apprise-api), or both. Each **New media request** alert includes the Silo username, title, media type and year when available. If username lookup fails, the alert uses the account ID. When Silo supplies a TMDB poster path, Bark downloads the poster directly from image.tmdb.org on your phone. No Silo key is sent to TMDB or Bark. All statuses and sources are included, including auto-approved and watchlist requests.
 
 ## Setup
 
-### 1. Set up the Bark server
+### 1. Choose a notification service
+
+Bark is the default. For Apprise only, configure the API below, then skip to step 3. For both services, complete both setups.
+
+#### Apprise API
+
+1. Run [Apprise API](https://github.com/caronc/apprise-api#readme) separately. In its web interface create a saved configuration, add your destinations, and test delivery there.
+2. Copy the full notification endpoint into `.env` in step 3. Replace the example hostname and configuration key. Use HTTPS and treat this URL as a secret. The bridge expects an HTTP endpoint, not a plugin URL such as `discord://`.
+3. Optionally supply a tag to select destinations. Use a specific tag if your Apprise server requires one.
+
+```dotenv
+NOTIFICATION_PROVIDER=apprise
+APPRISE_URL=https://apprise.example.com/notify/YOUR_CONFIG_KEY
+APPRISE_TAG=
+```
+
+Choose `both` to keep Bark enabled too. Apprise receives the title, requester and media details. When Silo supplies a poster path, the bridge includes a TMDB image URL as an [Apprise attachment](https://github.com/caronc/apprise-api#readme). Allow the Apprise server to reach `image.tmdb.org` and enable attachments. Display depends on the destination. Missing posters produce text-only alerts. If Apprise rejects the request with HTTP 400, 413 or 415, the bridge retries once without the image. **Bark encryption does not protect the Apprise copy.** Choose trusted destinations. iOS links and nightly removal are Bark-only features.
+
+#### Bark server
 
 If you already run Bark, skip to step 2. Otherwise, install Docker with Compose v2 and follow the [official Bark server installation and configuration guide on GitHub](https://github.com/Finb/bark-server#readme). The server runs separately from this bridge. It needs outbound access to Apple Push Notification service (APNs).
 
@@ -29,7 +47,7 @@ Replace the example key with yours. Leave out the slashes, title, body and query
 
 #### Android
 
-[Official Bark](https://bark.day.app/en-us/) uses Apple's APNs and has no official Android client. There is no Android device key setup for this bridge. Android delivery would require support for another notification service.
+[Official Bark](https://bark.day.app/en-us/) uses Apple's APNs and has no official Android client. There is no Android device key setup for this bridge. For Android, use Apprise with an Android-compatible destination such as ntfy.
 
 ### 3. Configure the bridge
 
@@ -45,11 +63,14 @@ Edit `.env` locally. Keep both keys private. Use HTTPS where possible.
 | --- | --- |
 | SILO_URL | Silo base URL, e.g. http://host.docker.internal:8090 |
 | SILO_API_KEY | Admin account API key with [admin:monitor:read](https://github.com/Silo-Server/silo-server/blob/main/docs/api-keys-api.md) scope, without the Bearer prefix |
+| NOTIFICATION_PROVIDER | `bark` (default), `apprise` or `both` |
+| APPRISE_URL | Full notification endpoint, required for Apprise |
+| APPRISE_TAG | Optional tag filter |
 | BARK_URL | Self-hosted Bark base URL, e.g. http://host.docker.internal:8080 without /push or a device key |
 | BARK_DEVICE_KEY | Device key shown in the phone's Bark app for this server |
 | SILO_DEEP_LINK_ENABLED | Open Silo on iOS when tapping a media alert. Defaults to `true`. Set to `false` to disable. |
 | POLL_SECONDS | Positive integer, default 10 |
-| SILO_CLEANUP_APPROVED_SERIES | Defaults to `true`. Set to `false` to stop nightly removal requests. |
+| SILO_CLEANUP_APPROVED_MEDIA | Defaults to `true`. Set to `false` to stop nightly removal requests. |
 
 ### Opening media on iPhone
 
@@ -57,9 +78,13 @@ Install Silo and sign in to the same server. Tap a new media alert to open the l
 
 ### Message retention
 
-On the first poll after midnight (Docker host time via `/etc/localtime`), the bridge checks Silo for approved series, including those already queued, downloading or completed. It catches up after downtime. Pending, cancelled and declined requests, movies and startup tests are left alone.
+On the first poll after midnight (Docker host time via `/etc/localtime`), the bridge checks Silo for approved movies and series, including those already queued, downloading or completed. It catches up after downtime. Pending, cancelled and declined requests and startup tests are left alone.
 
-Only series alerts sent while cleanup is enabled have tracked IDs. The state volume stores request IDs and random Bark IDs. Use a separate volume for each server and phone. The [Bark server](https://github.com/Finb/bark-server/blob/master/apns/apns.go) sends a silent deletion request to [Bark on iOS](https://github.com/Finb/Bark/blob/master/Bark/AppDelegate.swift). Use current versions of both. The random ID and delete flag travel outside the encrypted content, so use HTTPS. Server acceptance does not guarantee iOS background delivery. Failed submissions retry on subsequent polls.
+Check the last night’s activity with `docker compose logs --since 24h bridge | grep -Ei 'cleanup|approved|removal'`. Startup shows the container timezone and whether cleanup is enabled. Nightly logs list approved IDs and titles (IDs only with Bark encryption), missing IDs, and accepted and failed removal counts. An accepted removal confirms server acceptance only. A failed removal does not block other alerts in the batch.
+
+The legacy `SILO_CLEANUP_APPROVED_SERIES` setting applies to both types if the new setting is absent. Previously tracked series remain eligible. Movie alerts sent before this update lack tracking IDs and cannot be removed retroactively.
+
+Only movie and series alerts sent while cleanup is enabled have tracked IDs. The state volume stores request IDs and random Bark IDs. Use a separate volume for each server and phone. The [Bark server](https://github.com/Finb/bark-server/blob/master/apns/apns.go) sends a silent deletion request to [Bark on iOS](https://github.com/Finb/Bark/blob/master/Bark/AppDelegate.swift). Use current versions of both. The random ID and delete flag travel outside the encrypted content, so use HTTPS. Server acceptance does not guarantee iOS background delivery. Failed submissions retry on subsequent polls.
 
 Use ports published on the Docker host for host.docker.internal. For remote hosts use their reachable DNS names or IPs. Localhost inside the worker points to the worker itself. If using Docker service names, attach the bridge to the same external Docker network as those services.
 
@@ -110,13 +135,13 @@ docker compose up -d --build
 docker compose logs -f bridge
 ```
 
-Each time the bridge starts, it sends one **Test** notification with the message “Hello from Silo notification app” using your configured Bark encryption settings. If the test fails, the bridge logs a warning and continues polling without retrying the test.
+Each time the bridge starts, it sends each enabled service one **Test** notification with the message “Hello from Silo notification app” using Bark encryption for the Bark copy when enabled. If the test fails, the bridge logs a warning and continues polling without retrying the test.
 
-On first startup, wait for “Watching for new Silo requests”, then request a movie in Silo. Check the phone and look for “Bark accepted request” after the next poll. HTTP 401 or 403 from Silo suggests checking the key and its scope.
+On first startup, wait for “Watching for new Silo requests”, then request a movie in Silo. Check the phone and look for “Bark accepted request” or “Apprise accepted request” after the next poll. HTTP 401 or 403 from Silo suggests checking the key and its scope.
 
 ## Operation
 
-The first successful poll skips existing requests. A named volume stores the last processed ID across restarts. Run one worker per queue. Failed pushes block later requests until the next successful retry. A lost response or a crash before saving can duplicate a push. If the last ID disappears from Silo's history, older entries can replay. Removing the state volume resets the baseline.
+Each enabled service polls Silo separately and skips existing requests on its first successful poll. A named volume stores a separate last processed ID for each service across restarts. Run one worker per queue. Failed pushes block later requests for that service until the next successful retry. A lost response or a crash before saving can duplicate a push. If the last ID disappears from Silo's history, older entries can replay. Removing the state volume resets the baseline.
 
 Compose mounts ./src read-only at /app. Edit src/bridge.py locally and run `docker compose restart bridge` to reload. After changing .env run `docker compose up -d --force-recreate`.
 

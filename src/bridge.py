@@ -119,6 +119,13 @@ def encrypt_payload(payload, settings):
     return envelope
 
 
+def poster_url(item):
+    poster = item.get("poster_path")
+    if isinstance(poster, str) and re.fullmatch(r"/?[A-Za-z0-9_-]+[.](?:jpg|jpeg|png|webp)", poster, re.I):
+        return "https://image.tmdb.org/t/p/w500/" + poster.lstrip("/")
+    return None
+
+
 def push(config, item, body, notification_id=None):
     payload = {
         "title": "New media request",
@@ -131,10 +138,9 @@ def push(config, item, body, notification_id=None):
             payload["url"] = "silo://item/" + quote(content_id, safe="")
         elif item.get("title"):
             payload["url"] = "silo://search?q=" + quote(item["title"], safe="")
-    # Bark downloads the poster on the phone. Never include Silo credentials.
-    poster = item.get("poster_path")
-    if isinstance(poster, str) and re.fullmatch(r"/?[A-Za-z0-9_-]+[.](?:jpg|jpeg|png|webp)", poster, re.I):
-        payload["image"] = "https://image.tmdb.org/t/p/w500/" + poster.lstrip("/")
+    image = poster_url(item)
+    if image:
+        payload["image"] = image
     send_bark(config, payload, notification_id)
 
 
@@ -149,12 +155,44 @@ def send_bark(config, payload, notification_id=None):
     post_bark(config, payload)
 
 
+class BarkRejected(ValueError):
+    def __init__(self, code):
+        super().__init__("Bark rejected push")
+        self.code = code if isinstance(code, int) else "unknown"
+
+
 def post_bark(config, payload):
     payload["device_key"] = config["BARK_DEVICE_KEY"]
     result = fetch(Request(config["BARK_URL"] + "/push", json.dumps(payload).encode(),
                            {"Content-Type": "application/json"}))
     if result.get("code") != 200:
-        raise ValueError("Bark rejected push")
+        raise BarkRejected(result.get("code"))
+
+
+def send_apprise(config, title, body, image=None):
+    payload = {"title": title, "body": body, "format": "text"}
+    if config.get("APPRISE_TAG"):
+        payload["tag"] = config["APPRISE_TAG"]
+    if image:
+        payload["attachment"] = image
+    try:
+        post_apprise(config, payload)
+    except HTTPError as error:
+        if not image or error.code not in (400, 413, 415):
+            raise
+        error.close()
+        logging.warning("Apprise rejected the poster request, retrying without artwork")
+        del payload["attachment"]
+        post_apprise(config, payload)
+
+
+def post_apprise(config, payload):
+    request = Request(config["APPRISE_URL"], json.dumps(payload).encode(),
+                      {"Content-Type": "application/json"})
+    # Apprise may return plain text or an empty successful response.
+    with http.open(request, timeout=15) as response:
+        if response.status not in (200, 201, 202, 204):
+            raise ValueError("Apprise did not accept the full notification")
 
 
 def save(path, request_id):
@@ -163,33 +201,67 @@ def save(path, request_id):
     temp.replace(path)
 
 
-def cleanup_series(config, path, today):
+CLEANUP_TYPES = {"movie", "series"}
+# Keep the existing volume filename so previously tracked series survive upgrades.
+TRACKING_FILE = "series.json"
+
+
+def cleanup_media(config, path, today):
     if not path.exists():
+        logging.info("Nightly Bark cleanup %s | No tracked media alerts yet", today)
         return
     state = json.loads(path.read_text())
     if state["day"] >= today:
+        logging.info("Nightly Bark cleanup already completed for %s", state["day"])
         return
     tracked = state["alerts"]
+    logging.info("Nightly Bark cleanup %s | Checking %d tracked media alerts", today, len(tracked))
+    eligible = {}
+    missing = set(tracked)
     if tracked:
-        for item in requests_since(config, "", media_type="series"):
+        for item in requests_since(config, ""):
             key = item["id"]
-            if key not in tracked or item.get("media_type") != "series":
+            if key not in tracked or item.get("media_type") not in CLEANUP_TYPES:
                 continue
+            missing.discard(key)
             approved = item.get("approved_at") or item.get("status") in (
                 "approved", "queued", "downloading", "completed"
             )
             if not approved or item.get("outcome") in ("declined", "cancelled"):
                 continue
+            label = f"#{key}"
+            if not config.get("encryption") and item.get("title"):
+                label += " " + " ".join(item["title"].splitlines())
+            eligible[key] = label
+    if missing:
+        logging.warning("Nightly Bark cleanup | Tracked IDs missing from Silo: %s", ", ".join(sorted(missing)))
+    if eligible:
+        logging.info("The following requests were approved [%s] and will be marked for deletion from Bark.",
+                     ", ".join(eligible.values()))
+    else:
+        logging.info("Nightly Bark cleanup | No approved tracked media to remove")
+    failed = 0
+    for key in eligible:
+        try:
             # Bark processes silent deletes outside the encryption extension.
             post_bark(config, {"id": tracked[key], "delete": "1"})
-            del tracked[key]
-            save(path, json.dumps(state))
-            logging.info("Bark accepted removal for series request #%s", key)
+        except Exception as error:
+            failed += 1
+            logging.warning("Bark removal failed for media request #%s (%s, code %s)",
+                            key, type(error).__name__, getattr(error, "code", "unknown"))
+            continue
+        del tracked[key]
+        save(path, json.dumps(state))
+        logging.info("Bark accepted removal for media request #%s", key)
+    logging.info("Nightly Bark cleanup | %d accepted, %d failed, %d still tracked",
+                 len(eligible) - failed, failed, len(tracked))
+    if failed:
+        raise RuntimeError("Bark removal failed")
     state["day"] = today
     save(path, json.dumps(state))
 
 
-def poll(config, path, announced):
+def poll(config, path, announced, provider="Bark"):
     last = path.read_text() if path.exists() else None
     pending = requests_since(config, last)
     if last is None:
@@ -209,8 +281,10 @@ def poll(config, path, announced):
                 logging.info("New media request #%s | %s", key, " ".join(body.splitlines()))
             announced[key] = body
     for item in reversed(pending):
-        if config.get("cleanup") and item.get("media_type") == "series":
-            tracking = path.with_name("series.json")
+        if provider == "Apprise":
+            send_apprise(config, "New media request", announced[item["id"]], poster_url(item))
+        elif config.get("cleanup") and item.get("media_type") in CLEANUP_TYPES:
+            tracking = path.with_name(TRACKING_FILE)
             state = json.loads(tracking.read_text()) if tracking.exists() else {
                 "day": date.today().isoformat(), "alerts": {}
             }
@@ -221,19 +295,30 @@ def poll(config, path, announced):
             push(config, item, announced[item["id"]])
         save(path, item["id"])
         del announced[item["id"]]
-        logging.info("Bark accepted request %s", item["id"])
+        logging.info("%s accepted request %s", provider, item["id"])
 
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     logging.info("Silo media server notification app")
+    mode = os.getenv("NOTIFICATION_PROVIDER", "bark").strip().lower()
+    providers = {"bark": ["Bark"], "apprise": ["Apprise"], "both": ["Bark", "Apprise"]}.get(mode)
+    if not providers:
+        raise SystemExit("NOTIFICATION_PROVIDER must be bark, apprise or both")
     config = {}
-    for key in ("SILO_URL", "SILO_API_KEY", "BARK_URL", "BARK_DEVICE_KEY"):
+    required = ["SILO_URL", "SILO_API_KEY"]
+    if "Bark" in providers:
+        required.extend(["BARK_URL", "BARK_DEVICE_KEY"])
+    if "Apprise" in providers:
+        required.append("APPRISE_URL")
+        config["APPRISE_TAG"] = os.getenv("APPRISE_TAG", "").strip()
+    for key in required:
         value = os.getenv(key, "").strip()
         if not value:
             raise SystemExit(f"Set {key} in .env")
         if key.endswith("_URL"):
-            value = value.rstrip("/")
+            if key != "APPRISE_URL":
+                value = value.rstrip("/")
             url = urlsplit(value)
             if url.scheme not in ("http", "https") or not url.hostname or url.query or url.fragment:
                 raise SystemExit(f"Invalid {key} in .env")
@@ -242,11 +327,17 @@ def main():
     if deep_links not in ("true", "false"):
         raise SystemExit("SILO_DEEP_LINK_ENABLED must be true or false")
     config["SILO_DEEP_LINK_ENABLED"] = deep_links == "true"
-    cleanup = os.getenv("SILO_CLEANUP_APPROVED_SERIES", "true").strip().lower()
+    cleanup = os.getenv("SILO_CLEANUP_APPROVED_MEDIA",
+                        os.getenv("SILO_CLEANUP_APPROVED_SERIES", "true")).strip().lower()
     if cleanup not in ("true", "false"):
-        raise SystemExit("SILO_CLEANUP_APPROVED_SERIES must be true or false")
-    config["cleanup"] = cleanup == "true"
-    config["encryption"] = encryption_settings(os.environ)
+        raise SystemExit("SILO_CLEANUP_APPROVED_MEDIA must be true or false")
+    config["cleanup"] = "Bark" in providers and cleanup == "true"
+    if config["cleanup"]:
+        logging.info("Nightly Bark cleanup enabled for movies and series at 00:00 local time (%s)",
+                     time.strftime("%Z %z"))
+    else:
+        logging.info("Nightly Bark cleanup disabled")
+    config["encryption"] = encryption_settings(os.environ) if "Bark" in providers else None
     if config["encryption"]:
         mode, key = config["encryption"]
         # Exercise the configured cipher before polling, without sending a push.
@@ -263,28 +354,37 @@ def main():
     interval = int(os.getenv("POLL_SECONDS", "10"))
     if interval < 1:
         raise SystemExit("POLL_SECONDS must be positive")
-    try:
-        send_bark(config, {"title": "Test", "body": "Hello from Silo notification app", "group": "Silo"})
-    except Exception as error:
-        logging.warning("Startup test failed (%s), continuing with Silo polling", type(error).__name__)
-    else:
-        logging.info("Bark accepted startup test")
+    for provider in providers:
+        try:
+            body = "Hello from Silo notification app"
+            if provider == "Apprise":
+                send_apprise(config, "Test", body)
+            else:
+                send_bark(config, {"title": "Test", "body": body, "group": "Silo"})
+        except Exception as error:
+            logging.warning("%s startup test failed (%s), continuing with Silo polling",
+                            provider, type(error).__name__)
+        else:
+            logging.info("%s accepted startup test", provider)
     logging.info("Checking Silo for new requests every %d seconds", interval)
-    announced = {}
+    announced = {provider: {} for provider in providers}
+    paths = {"Bark": Path("/data/last-id"), "Apprise": Path("/data/apprise-last-id")}
     checked_day = None
     while True:
         today = date.today().isoformat()
         if config["cleanup"] and today != checked_day:
             try:
-                cleanup_series(config, Path("/data/series.json"), today)
+                cleanup_media(config, Path("/data") / TRACKING_FILE, today)
                 checked_day = today
             except Exception as error:
-                logging.warning("Series cleanup failed (%s), will retry", type(error).__name__)
-        try:
-            poll(config, Path("/data/last-id"), announced)
-        except Exception as error:
-            logging.error("Poll failed (%s %s), retrying in %ds",
-                          type(error).__name__, getattr(error, "code", ""), interval)
+                logging.warning("Media cleanup failed (%s, code %s), retrying in %ds",
+                                type(error).__name__, getattr(error, "code", "unknown"), interval)
+        for provider in providers:
+            try:
+                poll(config, paths[provider], announced[provider], provider)
+            except Exception as error:
+                logging.error("%s poll failed (%s %s), retrying in %ds", provider,
+                              type(error).__name__, getattr(error, "code", ""), interval)
         time.sleep(interval)
 
 
